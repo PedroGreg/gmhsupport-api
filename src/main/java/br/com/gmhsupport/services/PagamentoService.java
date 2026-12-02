@@ -152,7 +152,20 @@ public class PagamentoService {
         corpo.put("date_of_expiration", expira.atZone(FUSO).format(DATA_MP));
         corpo.put("payer", pagador(p));
 
-        Map<String, Object> r = comAviso(corpo, c -> mp.criarPagamento(c, "gmh-pix-" + p.getId() + "-" + UUID.randomUUID()));
+        Map<String, Object> r;
+        try {
+            r = comAviso(corpo, c -> mp.criarPagamento(c, "gmh-pix-" + p.getId() + "-" + UUID.randomUUID()));
+        } catch (MercadoPagoException e) {
+            // Contas de teste do Mercado Pago não criam Pix pela API ("Unauthorized use of live credentials").
+            // Em modo de teste (PAGAMENTO_SIMULADO=true) usamos um Pix simulado; em produção o erro aparece normalmente.
+            if (simular && e.getMessage() != null && e.getMessage().contains("live credentials")) {
+                logger.warn("Pix do pagamento {}: conta de teste não cria Pix no Mercado Pago, usando Pix simulado", p.getId());
+                p.setCodigoPix(codigoPixFicticio(p.getValor()));
+                p.setMpStatus("simulado");
+                return;
+            }
+            throw e;
+        }
         String copiaECola = texto(r, "point_of_interaction", "transaction_data", "qr_code");
         if (copiaECola == null) {
             throw new MercadoPagoException("O Mercado Pago não gerou o código Pix. Confira se a conta tem uma chave Pix cadastrada.");
@@ -251,6 +264,27 @@ public class PagamentoService {
             aoConfirmar(pagamento, "Pix — teste simulado");
         }
         return new PagamentoResponseDTO(pagamento);
+    }
+
+    // ===== Rotas de teste do admin (/admin/teste) =====
+
+    public boolean modoSimulado() {
+        return simular;
+    }
+
+    // Admin aprova um pagamento pendente sem passar pelo Mercado Pago. Só com PAGAMENTO_SIMULADO=true.
+    @Transactional
+    public PagamentoResponseDTO aprovarSimulado(Long pagamentoId) {
+        if (!simular) throw new IllegalStateException("Disponível só com PAGAMENTO_SIMULADO=true.");
+        Pagamento p = pagamentoRepository.findById(pagamentoId)
+                .orElseThrow(() -> new CustomNotFoundException("Pagamento não encontrado: " + pagamentoId));
+        if (p.getStatus() == StatusPagamento.pago || p.getStatus() == StatusPagamento.estornado) {
+            throw new IllegalStateException("Este pagamento já está " + p.getStatus() + ".");
+        }
+        FormaPagamento forma = p.getMeio() == MeioPagamento.pix ? FormaPagamento.pix : FormaPagamento.credito;
+        aprovar(p, p.getMpPagamentoId(), forma, 1, p.getMeio() == MeioPagamento.pix ? null : "0000", null, "simulado");
+        aoConfirmar(p, "teste simulado pelo admin");
+        return new PagamentoResponseDTO(p);
     }
 
     // Consulta o Mercado Pago e aplica o resultado (Pix: pelo id; cartão: pela referência)
